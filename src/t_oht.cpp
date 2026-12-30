@@ -79,6 +79,7 @@ enum VoiceType {
     VOICE_CYMBAL,
     VOICE_RIM,
     VOICE_COW,
+    VOICE_OPEN,
     VOICE_COUNT
 };
 
@@ -98,7 +99,13 @@ typedef struct {
     float gain;
     float tone;
     float state;
+    float high, band, age, cursor, step, excite, quadrature;
+    uint8_t digital;
 } DrumVoice;
+
+// Original short attacks. The rest of the decay is synthesized live.
+static constexpr int kAttackRate = 24000;
+static constexpr int kAttackSize = kAttackRate * 96 / 1000;
 
 typedef struct {
     const LV2_Atom_Sequence* midi_in;
@@ -114,6 +121,8 @@ typedef struct {
     float smoothed[CTRL_COUNT];
     float target[CTRL_COUNT];
     DrumVoice voices[VOICE_COUNT];
+    float metal_phase[6], metal, blend;
+    int8_t attacks[3][kAttackSize];
     float tone_state_l;
     float tone_state_r;
 } TOht;
@@ -172,8 +181,9 @@ static inline int note_to_voice(const uint8_t note) {
         case 39:
             return VOICE_CLAP;
         case 42:
-        case 46:
             return VOICE_HAT;
+        case 46:
+            return VOICE_OPEN;
         case 45:
             return VOICE_TOM;
         case 49:
@@ -233,15 +243,80 @@ static void update_targets(TOht* self) {
 }
 
 static inline void smooth_controls(TOht* self) {
-    const float glide_ms = 1.0f + (self->target[CTRL_GLIDE_MS] * 199.0f);
-    const float coeff = expf(-1.0f / ((glide_ms * 0.001f) * (float)self->sample_rate));
-    const float blend = 1.0f - coeff;
+    const float blend = self->blend;
     for (int i = 0; i < CTRL_COUNT; ++i) {
         self->smoothed[i] += (self->target[i] - self->smoothed[i]) * blend;
     }
 }
 
+// Render deterministic, independent 6-bit transients before audio starts.
+static void build_attacks(TOht* self) {
+    uint32_t seed = 0x544f4854u;
+    for (int k = 0; k < 3; ++k) {
+        float prev = 0.f;
+        for (int j = 0; j < kAttackSize; ++j) {
+            seed = 1664525u * seed + 1013904223u;
+            const float n = (float)(seed >> 8) * (2.f / 16777216.f) - 1.f;
+            const float t = (float)j / kAttackRate;
+            const float base = k == 2 ? 2571.f : (k ? 4079.f : 4837.f);
+            const float ring = sinf(TWO_PI * base * t) +
+                .66f * sinf(TWO_PI * base * 1.427f * t) +
+                .45f * sinf(TWO_PI * base * 2.179f * t);
+            const float sample = .43f * (n - prev) + .21f * ring * expf(-t * (k ? 18.f : 48.f));
+            self->attacks[k][j] = (int8_t)clampf(floorf(sample * 32.f + .5f), -32.f, 31.f);
+            prev = n;
+        }
+    }
+}
+
+static inline float edge(float x, float dt) {
+    if (x < dt) { x /= dt; return 2.f*x - x*x - 1.f; }
+    if (x > 1.f - dt) { x = (x - 1.f)/dt; return x*x + 2.f*x + 1.f; }
+    return 0.f;
+}
+
+static inline void advance_metal(TOht* self) {
+    static const float hz[6] = {205.3f, 304.7f, 369.2f, 523.4f, 548.1f, 803.9f};
+    const float tune = 1.f + .45f * (self->smoothed[CTRL_TUNING] - .5f);
+    float sum = 0.f;
+    for (int k=0; k<6; ++k) {
+        const float dt = clampf(hz[k] * tune * self->inv_sample_rate, 0.f, .45f);
+        float& x = self->metal_phase[k];
+        x += dt;
+        if (x >= 1.f) x -= 1.f;
+        sum += (x < .5f ? 1.f : -1.f) + edge(x, dt) - edge(x < .5f ? x+.5f : x-.5f, dt);
+    }
+    self->metal = sum * .41f;
+}
+
+static inline float render_metal(TOht* self, DrumVoice* v, float noise) {
+    const bool cym = v->type == VOICE_CYMBAL;
+    const float tone = cym ? .48f : self->smoothed[CTRL_HAT_TONE];
+    float raw = self->metal;
+    if (v->digital) {
+        const int bank = cym ? 2 : (v->type == VOICE_OPEN ? 1 : 0);
+        const int j = (int)v->cursor;
+        raw = .67f * noise + .23f * sinf(TWO_PI*v->phase_b);
+        if (j < kAttackSize-1) {
+            const int8_t* a = self->attacks[bank];
+            const float sample = (a[j]+(a[j+1]-a[j])*(v->cursor-j)) / 32.f;
+            const float fade = clampf((kAttackSize-1-v->cursor)/(kAttackRate*.022f),0.f,1.f);
+            raw += fade * (sample - raw);
+            v->cursor += v->step;
+        }
+    }
+    // Two high-pass stages followed by a variable low-pass pole.
+    const float hp = clampf((cym ? 12000.f : 15500.f + tone*13200.f) * self->inv_sample_rate,.01f,.90f);
+    v->state += hp*(raw-v->state);
+    const float high = raw-v->state;
+    v->high += hp*(high-v->high);
+    v->band += (.54f + .44f*tone)*(high-v->high-v->band);
+    const float body = v->band * (v->digital ? 1.8f : 2.4f) + noise * (cym ? .075f : .042f);
+    return body * (v->env_a*.68f + v->env_b*.32f) * v->gain;
+}
+
 static void reset_voices(TOht* self) {
+    for (int k=0;k<6;++k) self->metal_phase[k] = k / 6.f;
     memset(self->voices, 0, sizeof(self->voices));
     self->tone_state_l = 0.0f;
     self->tone_state_r = 0.0f;
@@ -251,10 +326,18 @@ static void reset_voices(TOht* self) {
 static void trigger_voice(TOht* self, const int voice_id, const float velocity) {
     DrumVoice* v = &self->voices[voice_id];
     const float mode909 = self->machine_mode ? 1.0f : 0.0f;
-    const float accent = 0.80f + (self->smoothed[CTRL_ACCENT_AMOUNT] * 0.80f);
+
     const float vel_sense = self->smoothed[CTRL_VELOCITY_SENSITIVITY];
     const float vel = clampf(velocity, 0.0f, 1.0f);
-    const float gain = accent * ((1.0f - vel_sense) + (vel * vel_sense));
+    const float strength = 1.f - vel_sense * (1.f - vel);
+    const float accent = self->smoothed[CTRL_ACCENT_AMOUNT] * strength * strength;
+    const float gain = strength * (.90f + .58f * accent);
+    const float sr = (float)self->sample_rate;
+    if (voice_id == VOICE_HAT || voice_id == VOICE_OPEN) {
+        DrumVoice& other = self->voices[voice_id == VOICE_HAT ? VOICE_OPEN : VOICE_HAT];
+        // Let the previous articulation die away instead of truncating the waveform.
+        other.decay_a = other.decay_b = decay_coeff(.0015f, sr);
+    }
     const float tuning = (self->smoothed[CTRL_TUNING] * 2.0f) - 1.0f;
     const float tune_mul = powf(2.0f, tuning);
     const float click = self->smoothed[CTRL_TRANSIENT_CLICK];
@@ -263,7 +346,9 @@ static void trigger_voice(TOht* self, const int voice_id, const float velocity) 
     v->active = 1;
     v->type = (uint8_t)voice_id;
     v->env_a = 1.0f;
-    v->env_b = 1.0f;
+    v->env_b = 1.f + .35f * accent;
+    v->digital = self->machine_mode;
+    v->step = kAttackRate * self->inv_sample_rate * tune_mul;
     v->gain = gain;
     v->phase_a = lcg_noise(self) * 0.5f + 0.5f;
     v->phase_b = lcg_noise(self) * 0.5f + 0.5f;
@@ -278,6 +363,13 @@ static void trigger_voice(TOht* self, const int voice_id, const float velocity) 
             v->decay_b = decay_coeff(0.012f + click * 0.030f, (float)self->sample_rate);
             v->pan = 0.0f;
             v->tone = 1.0f + self->smoothed[CTRL_KICK_DRIVE] * (mode909 ? 2.4f : 1.6f);
+            v->phase_a = 0.f;
+            if (!mode909) {
+                v->pitch_sweep = 34.f * tune_mul;
+                v->decay_b = decay_coeff(.009f, sr);
+                v->decay_a = decay_coeff((.055f + .45f*self->smoothed[CTRL_KICK_DECAY])*(1.f+.25f*accent), sr);
+                v->excite = 1.f + .33f*accent;
+            }
             break;
         }
         case VOICE_SNARE: {
@@ -300,15 +392,16 @@ static void trigger_voice(TOht* self, const int voice_id, const float velocity) 
             v->tone = 0.5f;
             break;
         }
+        case VOICE_OPEN:
         case VOICE_HAT: {
-            const float decay = 0.02f + self->smoothed[CTRL_HAT_DECAY] * (mode909 ? 0.55f : 0.35f);
-            const float tone = 0.30f + self->smoothed[CTRL_HAT_TONE] * 0.70f;
-            v->freq_a = (1900.0f + tone * 2800.0f) * (mode909 ? 1.15f : 0.95f);
-            v->freq_b = v->freq_a * (mode909 ? 1.61f : 1.47f);
-            v->decay_a = decay_coeff(decay, (float)self->sample_rate);
-            v->decay_b = decay_coeff(decay * 0.45f, (float)self->sample_rate);
-            v->pan = 0.35f;
-            v->tone = tone;
+            const bool open = voice_id == VOICE_OPEN;
+            const float knob = self->smoothed[CTRL_HAT_DECAY];
+            const float decay = (open ? .10f+.39f*knob : .012f+.047f*knob)
+                              * (mode909 ? .91f : 1.f) * (1.f+.20f*accent);
+            v->freq_b = 6970.f * tune_mul;
+            v->decay_a = decay_coeff(decay, sr);
+            v->decay_b = decay_coeff(open ? .039f : .008f, sr);
+            v->pan = .35f;
             break;
         }
         case VOICE_TOM: {
@@ -379,6 +472,17 @@ static inline float render_voice(TOht* self, DrumVoice* v) {
 
     switch (v->type) {
         case VOICE_KICK: {
+            if (!v->digital) {
+                // Impulse-excited damped oscillator with a short pitch transient.
+                const float theta = TWO_PI * freq_a * self->inv_sample_rate;
+                const float sn = sinf(theta), cs = cosf(theta);
+                const float a = v->state, b = v->quadrature + v->excite;
+                v->excite = 0.f;
+                v->state = (a*cs + b*sn) * v->decay_a;
+                v->quadrature = (b*cs - a*sn) * v->decay_a;
+                y = (soft_sat(v->state*v->tone) + noise*v->env_b*.19f*self->smoothed[CTRL_TRANSIENT_CLICK])*v->gain;
+                break;
+            }
             float body = sa * (0.65f + v->tone * 0.35f);
             body = soft_sat(body * (1.0f + self->smoothed[CTRL_KICK_DRIVE] * 3.0f));
             const float click = noise * v->env_b * (0.05f + self->smoothed[CTRL_TRANSIENT_CLICK] * 0.25f);
@@ -393,30 +497,23 @@ static inline float render_voice(TOht* self, DrumVoice* v) {
             break;
         }
         case VOICE_CLAP: {
-            const float burst = (v->phase_a < 0.09f || (v->phase_a > 0.16f && v->phase_a < 0.22f) ||
-                                 (v->phase_a > 0.31f && v->phase_a < 0.36f))
-                                    ? 1.0f
-                                    : 0.0f;
-            const float noisy = noise * (0.8f + 0.2f * noise_color);
-            y = (noisy * burst * v->env_b + noisy * v->env_a * 0.45f) * v->gain * 0.85f;
+            const float spacing = v->digital ? .0105f : .0128f;
+            const float t = v->age / spacing;
+            const float burst = t < 3.f ? clampf(1.f - (t-floorf(t))*1.65f,0.f,1.f) : 0.f;
+            v->state += (noise-v->state) * (.13f+.25f*noise_color);
+            const float tail = clampf((t-2.f)*.75f,0.f,1.f) * v->env_a;
+            y = (noise-v->state) * (burst*v->env_b+.32f*tail)*v->gain;
             break;
         }
-        case VOICE_HAT: {
-            const float metal = (sa > 0.0f ? 1.0f : -1.0f) * (sb > 0.0f ? 1.0f : -1.0f);
-            const float noisy = (noise * 0.5f + metal * 0.5f) * (0.55f + v->tone * 0.45f);
-            y = noisy * (v->env_a * 0.8f + v->env_b * 0.2f) * v->gain * 0.65f;
+        case VOICE_OPEN:
+        case VOICE_HAT:
+        case VOICE_CYMBAL:
+            y = render_metal(self,v,noise);
             break;
-        }
         case VOICE_TOM: {
             const float body = (sa * 0.85f + sb * 0.15f);
             const float atk = noise * v->env_b * 0.08f;
             y = (body * v->env_a + atk) * v->gain * 0.75f;
-            break;
-        }
-        case VOICE_CYMBAL: {
-            const float metal = (sa + sb + sinf(TWO_PI * (v->phase_a + v->phase_b * 0.7f))) * 0.333f;
-            const float noisy = noise * (0.3f + noise_color * 0.7f);
-            y = (metal * v->env_a + noisy * v->env_b * 0.65f) * v->gain * 0.72f;
             break;
         }
         case VOICE_RIM: {
@@ -431,6 +528,7 @@ static inline float render_voice(TOht* self, DrumVoice* v) {
         }
     }
 
+    v->age += self->inv_sample_rate;
     v->env_a *= v->decay_a;
     v->env_b *= v->decay_b;
     if (v->env_a < 0.00008f && v->env_b < 0.00008f) {
@@ -444,6 +542,7 @@ static inline void process_range(TOht* self, const uint32_t start, const uint32_
     const float mode909 = self->machine_mode ? 1.0f : 0.0f;
     for (uint32_t i = start; i < end; ++i) {
         smooth_controls(self);
+        advance_metal(self);
 
         float left = 0.0f;
         float right = 0.0f;
@@ -530,6 +629,7 @@ static LV2_Handle instantiate(const LV2_Descriptor* descriptor,
         return NULL;
     }
 
+    build_attacks(self);
     self->midi_event = self->map->map(self->map->handle, LV2_MIDI__MidiEvent);
     reset_voices(self);
 
@@ -584,10 +684,12 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
 
     update_targets(self);
 
+    const float glide_ms = 1.f + self->target[CTRL_GLIDE_MS] * 199.f;
+    self->blend = 1.f - expf(-1000.f * self->inv_sample_rate / glide_ms);
     uint32_t frame = 0;
     if (self->midi_in) {
         LV2_ATOM_SEQUENCE_FOREACH (self->midi_in, ev) {
-            const uint32_t ev_frame = (ev->time.frames > n_samples) ? n_samples : ev->time.frames;
+            const uint32_t ev_frame = ev->time.frames <= 0 ? 0u : (ev->time.frames > n_samples ? n_samples : (uint32_t)ev->time.frames);
             if (ev_frame > frame) {
                 process_range(self, frame, ev_frame);
                 frame = ev_frame;
