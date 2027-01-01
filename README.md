@@ -1,23 +1,23 @@
-# T-oh-T · LV2 para S2400
+# T-oh-T · LV2 for S2400
 
-Batería con corte del charles abierto al tocar el cerrado, seis osciladores para los platos 808 y disparo preciso dentro del bloque MIDI.
+Drum machine with 808 and 909 sounds. The closed hi-hat chokes the open one. Six oscillators drive the 808 cymbals, and MIDI hits start at the requested sample.
 
-[Panel y prueba de escucha](docs/T-oh-T.md) · [Mediciones R1](docs/T-oh-T-resultados.txt)
+[Panel and listening guide](docs/T-oh-T.md) · [R1 measurements](docs/T-oh-T-resultados.txt)
 
-> La síntesis de los platos ha cambiado. Prueba los patrones guardados en una copia del proyecto.
+> Cymbal synthesis has changed. Try saved patterns on a copy of your project.
 
-## Compilación e instalación
+## Build and install
 
-En Linux ARM64 con GNU Make, GCC, G++, pkg-config y las cabeceras de desarrollo LV2, ejecuta desde una copia limpia del repositorio
+On ARM64 Linux, install GNU Make, GCC, G++, pkg-config and the LV2 development headers. Run the following command from a clean checkout.
 
 ```sh
 make -j1 all
 ```
 
-Las carpetas `.lv2` se encuentran en la raíz del proyecto. Copia al directorio de plugins de la tarjeta la carpeta de cada plugin que quieras probar con su biblioteca `.so`, `manifest.ttl` y el otro archivo `.ttl`. Guarda la versión anterior fuera de la ruta de búsqueda para evitar duplicar la URI. Vuelve a escanear los plugins y empieza con el volumen bajo.
+The `.lv2` folders are in the project root. Copy each complete plugin folder to the card’s plugin directory, including the `.so` library, `manifest.ttl` and the other `.ttl` file. Move previous versions outside the scan path to avoid duplicate URIs. Rescan the plugins and start at low volume.
 
-## Comprobaciones
+## Verification
 
-Los binarios ARM64 de R1 se probaron en QEMU a 44,1 y 48 kHz. Las guías recogen los ajustes de escucha y las mediciones. Queda por comprobar el panel, el sonido y el consumo de CPU en la S2400 física.
+The R1 ARM64 builds were tested under QEMU at 44.1 and 48 kHz. See the listening guides for settings and measurements. The panel, sound and CPU load still need checking on a physical S2400.
 
-[README de la versión anterior](https://github.com/TTplugs/T-oh-T/blob/42c11f947fba0f7f077bcd4389dd96c3fd43756c/README.md)
+[Previous README](https://github.com/TTplugs/T-oh-T/blob/42c11f947fba0f7f077bcd4389dd96c3fd43756c/README.md)
