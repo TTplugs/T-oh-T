@@ -1,25 +1,25 @@
-# T-oh-T · R1 para S2400
+# T-oh-T · R1 for S2400
 
-Batería con corte del charles abierto al tocar el cerrado, seis osciladores para los platos 808 y disparo preciso dentro del bloque MIDI.
+This drum machine features closed-hat choke, six oscillators for the 808 cymbals and sample-accurate MIDI triggering within each block.
 
-[Compilación e instalación](../README.md) · [Mediciones R1](T-oh-T-resultados.txt)
+[Build and installation](../README.md) · [Measurements R1](T-oh-T-resultados.txt)
 
-## Escucha comparativa
+## Listening test
 
-1. **Hi-hat**. Toca 42 y 46 con la misma velocidad. Después dispara 46 y a continuación 42. El cerrado recorta la cola abierta con una caída rápida. Compara los dos valores de Model y recorre HatDec y HatTon.
-2. **Bombo**. Toca 36 alternando velocidades 32 y 127. En 808 escucha el resonador excitado por impulso. En 909 escucha el barrido de tono. Prueba KikDec y KikDrv a igual volumen. Accent refuerza el ataque de los golpes fuertes según Vel.
-3. **Platos**. Alterna 42, 46 y 49. En 808 comparten seis osciladores de pulsos de fase libre con filtrado. En 909 los primeros 96 ms a velocidad nominal usan transitorios originales sintetizados a 24 kHz y cuantizados a seis bits, con transición a la cola sintetizada. Tune modifica la velocidad de lectura.
-4. **Palmas**. Toca 39 y ajusta ClpDec. Escucha las tres ráfagas iniciales y la cola. Comprueba el espacio entre ráfagas al cambiar de máquina.
-5. **Patrón completo**. Añade 38 (caja), 45 (tom), 37 (aro) y 56 (cencerro). Comprueba que se conservan los mandos al guardar y volver a abrir el proyecto.
+1. **Hi-hat.** Play 42 and 46 at equal velocity, then 46 followed by 42. The closed hat cuts the open tail with a short decay. Compare both Model settings and sweep HatDec and HatTon.
+2. **Kick.** Play 36 at alternating velocities of 32 and 127. Listen for the impulse-driven resonator in 808 mode and the pitch sweep in 909 mode. Compare KikDec and KikDrv at matched volume. Accent reinforces hard attacks according to Vel.
+3. **Cymbals.** Alternate 42, 46 and 49. In 808 mode they share six filtered, free-running pulse oscillators. In 909 mode the first 96 ms at normal speed use original synthetic transients at 24 kHz, quantised to six bits, fading into a synthesised tail. Tune changes playback speed.
+4. **Clap.** Play 39 and adjust ClpDec. Listen for three bursts and a tail. Compare burst spacing between models.
+5. **Full pattern.** Add 38 (snare), 45 (tom), 37 (rim) and 56 (cowbell). Save and reopen the project to check the settings.
 
-### Ajustes de partida
+### Starting points
 
-- **808 Rooted** con Model 0, KikDec 0,68, Snappy 0,40, Tone 0,48 y Limit 0,44.
-- **909 Punch** con Model 1, KikDrv 0,60, Snappy 0,62, Click 0,56 y Limit 0,58.
+- **808 Rooted** — Model 0, KikDec 0.68, Snappy 0.40, Tone 0.48 and Limit 0.44.
+- **909 Punch** — Model 1, KikDrv 0.60, Snappy 0.62, Click 0.56 and Limit 0.58.
 
-## Páginas previstas
+## Expected panel layout
 
-| Página | 1 | 2 | 3 | 4 |
+| Page | 1 | 2 | 3 | 4 |
 |---|---|---|---|---|
 | 1 | Model | Master | Smooth | Tune |
 | 2 | KikDec | KikDrv | Snappy | SnrDec |
@@ -28,10 +28,10 @@ Batería con corte del charles abierto al tocar el cerrado, seis osciladores par
 | 5 | Accent | Vel | Tone | NColor |
 | 6 | Click | Width | Limit | Trim |
 
-## Pruebas
+## Design and verification
 
-Dos compilaciones ARM64 idénticas. Linux bajo QEMU a 44,1 y 48 kHz. En 56 casos, la señal comenzó en la muestra programada, la 63. En la prueba de corte se disparó 42 tras 2.560 muestras de la nota 46. Midiendo la energía estéreo en las muestras 8.192 a 11.263 de la captura a 48 kHz, el descenso respecto al abierto solo fue de 26,38 dB en 808 y de 28,71 dB en 909. La prueba de fallo de reserva y reintento pasó en la copia instrumentada.
+Two Linux ARM64 builds were identical. QEMU runs at 44.1 and 48 kHz started audio at sample 63 as scheduled in all 56 cases. Triggering 42 after 2560 samples of note 46 reduced stereo energy over samples 8192–11263 at 48 kHz by 26.38 dB in 808 mode and 28.71 dB in 909 mode versus the open hat alone. An instrumented copy passed allocation failure and retry checks.
 
-Los sonidos se diseñaron por síntesis propia. Faltan la comparación con las máquinas originales y la validación del panel, el sonido y el consumo de CPU en la tarjeta física. La tabla de ataques requiere 6.912 bytes por instancia. El compilador avisó sobre paréntesis en las cabeceras LV2.
+All sounds use original synthesis. Comparisons with the original machines and checks of panel layout, sound and CPU usage on the physical card remain open. The attack table uses 6912 bytes per instance. The compiler reported parentheses warnings in the LV2 headers.
 
-Base [TTplugs/T-oh-T](https://github.com/TTplugs/T-oh-T/tree/42c11f947fba0f7f077bcd4389dd96c3fd43756c).
+Base revision [TTplugs/T-oh-T](https://github.com/TTplugs/T-oh-T/tree/42c11f947fba0f7f077bcd4389dd96c3fd43756c).
