@@ -242,12 +242,7 @@ static void update_targets(TOht* self) {
     self->target[CTRL_OUTPUT_TRIM] = quantize01(port_value(self->controls[PORT_OUTPUT_TRIM], 0.64f));
 }
 
-static inline void smooth_controls(TOht* self) {
-    const float blend = self->blend;
-    for (int i = 0; i < CTRL_COUNT; ++i) {
-        self->smoothed[i] += (self->target[i] - self->smoothed[i]) * blend;
-    }
-}
+
 
 // Render deterministic, independent 6-bit transients before audio starts.
 static void build_attacks(TOht* self) {
@@ -275,16 +270,20 @@ static inline float edge(float x, float dt) {
     return 0.f;
 }
 
-static inline void advance_metal(TOht* self) {
+static inline void advance_metal(TOht* self, bool audible, float* steps, float& previous_tune) {
     static const float hz[6] = {205.3f, 304.7f, 369.2f, 523.4f, 548.1f, 803.9f};
     const float tune = 1.f + .45f * (self->smoothed[CTRL_TUNING] - .5f);
     float sum = 0.f;
+    if (tune != previous_tune) {
+        previous_tune = tune;
+        for (int k=0;k<6;++k) steps[k]=clampf(hz[k]*tune*self->inv_sample_rate,0.f,.45f);
+    }
     for (int k=0; k<6; ++k) {
-        const float dt = clampf(hz[k] * tune * self->inv_sample_rate, 0.f, .45f);
+        const float dt = steps[k];
         float& x = self->metal_phase[k];
         x += dt;
         if (x >= 1.f) x -= 1.f;
-        sum += (x < .5f ? 1.f : -1.f) + edge(x, dt) - edge(x < .5f ? x+.5f : x-.5f, dt);
+        if (audible) sum += (x < .5f ? 1.f : -1.f) + edge(x, dt) - edge(x < .5f ? x+.5f : x-.5f, dt);
     }
     self->metal = sum * .41f;
 }
@@ -463,8 +462,8 @@ static inline float render_voice(TOht* self, DrumVoice* v) {
     wrap_phase(&v->phase_a);
     wrap_phase(&v->phase_b);
 
-    const float sa = sinf(TWO_PI * v->phase_a);
-    const float sb = sinf(TWO_PI * v->phase_b);
+    const auto sine_a = [&] { return sinf(TWO_PI * v->phase_a); };
+    const auto sine_b = [&] { return sinf(TWO_PI * v->phase_b); };
     const float noise = lcg_noise(self);
     const float noise_color = self->smoothed[CTRL_NOISE_COLOR];
 
@@ -483,7 +482,7 @@ static inline float render_voice(TOht* self, DrumVoice* v) {
                 y = (soft_sat(v->state*v->tone) + noise*v->env_b*.19f*self->smoothed[CTRL_TRANSIENT_CLICK])*v->gain;
                 break;
             }
-            float body = sa * (0.65f + v->tone * 0.35f);
+            float body = sine_a() * (0.65f + v->tone * 0.35f);
             body = soft_sat(body * (1.0f + self->smoothed[CTRL_KICK_DRIVE] * 3.0f));
             const float click = noise * v->env_b * (0.05f + self->smoothed[CTRL_TRANSIENT_CLICK] * 0.25f);
             y = (body * v->env_a + click) * v->gain;
@@ -491,7 +490,7 @@ static inline float render_voice(TOht* self, DrumVoice* v) {
         }
         case VOICE_SNARE: {
             v->state += (noise - v->state) * (0.08f + noise_color * 0.32f);
-            const float tonal = (sa * 0.75f + sb * 0.45f) * v->env_b;
+            const float tonal = (sine_a() * 0.75f + sine_b() * 0.45f) * v->env_b;
             const float noisy = (noise * (1.0f - noise_color) + v->state * noise_color) * v->tone;
             y = (tonal + noisy * v->env_a) * v->gain * 0.8f;
             break;
@@ -511,19 +510,19 @@ static inline float render_voice(TOht* self, DrumVoice* v) {
             y = render_metal(self,v,noise);
             break;
         case VOICE_TOM: {
-            const float body = (sa * 0.85f + sb * 0.15f);
+            const float body = (sine_a() * 0.85f + sine_b() * 0.15f);
             const float atk = noise * v->env_b * 0.08f;
             y = (body * v->env_a + atk) * v->gain * 0.75f;
             break;
         }
         case VOICE_RIM: {
             const float pulse = (v->phase_a < 0.12f) ? 1.0f : -1.0f;
-            y = (pulse * 0.55f + sb * 0.45f) * v->env_a * v->gain * 0.7f;
+            y = (pulse * 0.55f + sine_b() * 0.45f) * v->env_a * v->gain * 0.7f;
             break;
         }
         case VOICE_COW: {
-            const float ring = sinf(TWO_PI * (v->phase_a + sb * 0.13f));
-            y = (ring * 0.7f + sb * 0.3f) * v->env_a * v->gain * 0.72f;
+            const float ring = sinf(TWO_PI * (v->phase_a + sine_b() * 0.13f));
+            y = (ring * 0.7f + sine_b() * 0.3f) * v->env_a * v->gain * 0.72f;
             break;
         }
     }
@@ -540,16 +539,37 @@ static inline float render_voice(TOht* self, DrumVoice* v) {
 
 static inline void process_range(TOht* self, const uint32_t start, const uint32_t end) {
     const float mode909 = self->machine_mode ? 1.0f : 0.0f;
+    // Only advance ramps that can still change at this sample rate.
+    unsigned moving[CTRL_COUNT], count=0;
+    for (unsigned j=0; j<CTRL_COUNT; ++j) {
+        const float v=self->smoothed[j];
+        if (v+(self->target[j]-v)*self->blend!=v) moving[count++]=j;
+    }
+    // Only MIDI dispatch can start a voice between ranges. Keep all
+    // metal phases running even when no analogue cymbal consumes them.
+    unsigned slots[VOICE_COUNT], used=0;
+    bool audible=false;
+    for (unsigned j=0;j<VOICE_COUNT;++j) {
+        const auto& v=self->voices[j];
+        if (!v.active) continue;
+        slots[used++]=j;
+        if (!v.digital && (v.type==VOICE_OPEN || v.type==VOICE_HAT || v.type==VOICE_CYMBAL))
+            audible=true;
+    }
+    float steps[6], previous_tune=-1.f;
     for (uint32_t i = start; i < end; ++i) {
-        smooth_controls(self);
-        advance_metal(self);
+        for (unsigned j=0; j<count; ++j) {
+            const unsigned k=moving[j];
+            self->smoothed[k]+=(self->target[k]-self->smoothed[k])*self->blend;
+        }
+        advance_metal(self,audible,steps,previous_tune);
 
         float left = 0.0f;
         float right = 0.0f;
         const float width = self->smoothed[CTRL_STEREO_WIDTH];
 
-        for (int v = 0; v < VOICE_COUNT; ++v) {
-            DrumVoice* voice = &self->voices[v];
+        for (unsigned slot=0; slot<used; ++slot) {
+            DrumVoice* voice = &self->voices[slots[slot]];
             if (!voice->active) {
                 continue;
             }
@@ -677,10 +697,7 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
         return;
     }
 
-    for (uint32_t i = 0; i < n_samples; ++i) {
-        self->out_l[i] = 0.0f;
-        self->out_r[i] = 0.0f;
-    }
+    // process_range writes both channels for every frame.
 
     update_targets(self);
 

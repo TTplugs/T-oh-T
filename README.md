@@ -6,6 +6,14 @@ Drum machine with 808 and 909 sounds. The closed hi-hat chokes the open one. Six
 
 > Cymbal synthesis has changed. Try saved patterns on a copy of your project.
 
+## S2400 CPU1
+
+**[Download T-oh-T for ARM64](https://github.com/TTplugs/T-oh-T/releases/download/s2400-cpu1/T-oh-T-S2400-CPU1-ARM64.zip)**
+
+The metallic oscillators keep their phase while the engine skips unnecessary mixing for inactive voices.
+
+The ARM64 builds matched the previous release bit for bit in the audio tests at 44.1 and 48 kHz under QEMU. Actual CPU savings depend on the project and have not been measured on the S2400 DSP card.
+
 ## Build and install
 
 On ARM64 Linux, install GNU Make, GCC, G++, pkg-config and the LV2 development headers. Run the following command from a clean checkout.
